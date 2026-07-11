@@ -172,8 +172,13 @@ struct WeatherApiController {
     }
     
     func query(_ req: Request) async throws -> Response {
-        try await req.withApiParameter(subdomain, alias: alias) { host, params -> ForecastapiResult<MultiDomainsReader> in
-            let type = type ?? ApiType.detect(host: host)
+        OmMetrics.requestsForecastApiTotal.add(1, ordering: .relaxed)
+        guard OmMetrics.requestsRunning.load(ordering: .relaxed) <= RateLimiter.concurrencyLimitTotal else {
+            OmMetrics.requestsServiceOverloadedTotal.add(1, ordering: .relaxed)
+            throw RateLimitError.serviceOverloaded
+        }
+        return try await req.withApiParameter(subdomain, alias: alias) { info, params -> ForecastapiResult<MultiDomainsReader> in
+            let type = type ?? ApiType.detect(host: info.host)
             let currentTime = Timestamp.now()
             let currentTimeHour0 = currentTime.with(hour: 0)
             
@@ -312,6 +317,10 @@ struct WeatherApiController {
             let locations: [ForecastapiResult<MultiDomainsReader>.PerLocation]
             switch prepared {
             case .coordinates(let coordinates):
+                if let numberOfLocationsMaximum = info.numberOfLocationsMaximum, coordinates.count > numberOfLocationsMaximum {
+                    OmMetrics.requestsTooManyLocationsTotal.add(1, ordering: .relaxed)
+                    throw ForecastApiError.generic(message: "Only up to \(numberOfLocationsMaximum) locations can be requested at once")
+                }
                 locations = try await coordinates.asyncMap { prepared in
                     let coordinates = prepared.coordinate
                     let timezone = prepared.timezone
@@ -337,6 +346,13 @@ struct WeatherApiController {
                 locations = try await domains.asyncFlatMap({ domain in
                     guard let grid = domain.genericDomain?.grid else {
                         throw ForecastApiError.generic(message: "Bounding box calls not supported for domain \(domain)")
+                    }
+                    guard let numberOfGridCells = grid.estimatedNumberOfGridCells(boundingBox: bbox) else {
+                        throw ForecastApiError.generic(message: "Bounding box calls not supported for grid of domain \(domain)")
+                    }
+                    if let numberOfLocationsMaximum = info.numberOfLocationsMaximum, numberOfGridCells > numberOfLocationsMaximum {
+                        OmMetrics.requestsTooManyLocationsTotal.add(1, ordering: .relaxed)
+                        throw ForecastApiError.generic(message: "Only up to \(numberOfLocationsMaximum) locations can be requested at once")
                     }
                     guard let gridpoionts = grid.findBox(boundingBox: bbox) else {
                         throw ForecastApiError.generic(message: "Bounding box calls not supported for grid of domain \(domain)")
@@ -1122,6 +1138,21 @@ enum MultiDomains: String, RawRepresentableString, CaseIterable, Sendable {
             return .single(UkmoDomain.uk_deterministic_2km, UkmoVariable.self)
         case .ukmo_global_deterministic_10km:
             return .single(UkmoDomain.global_deterministic_10km, SurfaceAndPressureVariable<UkmoGlobalDeterministicSurfaceVariable, UkmoPressureVariable>.self)
+        case .meteoswiss_icon_ch1:
+            return .singleWithPrecipitationProbability(MeteoSwissDomain.icon_ch1, MeteoSwissVariable.self, precipitationProb: MeteoSwissDomain.icon_ch1_ensemble)
+        case .meteoswiss_icon_ch2:
+            return .singleWithPrecipitationProbability(MeteoSwissDomain.icon_ch2, MeteoSwissVariable.self, precipitationProb: MeteoSwissDomain.icon_ch2_ensemble)
+        case .meteoswiss_icon_seamless:
+            return .multiple([
+                (MeteoSwissDomain.icon_ch2_ensemble, ProbabilityVariable.self),
+                (MeteoSwissDomain.icon_ch1_ensemble, ProbabilityVariable.self),
+                (MeteoSwissDomain.icon_ch2, MeteoSwissVariable.self),
+                (MeteoSwissDomain.icon_ch1, MeteoSwissVariable.self)
+            ])
+        case .meteoswiss_icon_ch1_ensemble:
+            return .single(MeteoSwissDomain.icon_ch1_ensemble, MeteoSwissVariable.self)
+        case .meteoswiss_icon_ch2_ensemble:
+            return .single(MeteoSwissDomain.icon_ch2_ensemble, MeteoSwissVariable.self)
         case .meteoswiss_icon_ch1_ensemble_mean:
             return .single(MeteoSwissDomain.icon_ch1_ensemble_mean, VariableOrSpread<MeteoSwissVariable>.self)
         case .meteoswiss_icon_ch2_ensemble_mean:
@@ -1685,19 +1716,11 @@ enum MultiDomains: String, RawRepresentableString, CaseIterable, Sendable {
         case .italia_meteo_arpae_icon_2i:
             return [] // migrated
         case .meteoswiss_icon_ch1:
-            let probabilities: (any GenericReaderProtocol)? = try await ProbabilityReader.makeMeteoSwissReader(domain: .icon_ch1_ensemble, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            let reader: (any GenericReaderProtocol)? = try await MeteoSwissReader(domain: .icon_ch1, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            return [probabilities, reader].compactMap({ $0 })
+            return [] // migrated
         case .meteoswiss_icon_ch2:
-            let probabilities: (any GenericReaderProtocol)? = try await ProbabilityReader.makeMeteoSwissReader(domain: .icon_ch2_ensemble, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            let reader: (any GenericReaderProtocol)? = try await MeteoSwissReader(domain: .icon_ch2, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            return [probabilities, reader].compactMap({ $0 })
+            return [] // migrated
         case .meteoswiss_icon_seamless:
-            let probabilitiesCh1: (any GenericReaderProtocol)? = try await ProbabilityReader.makeMeteoSwissReader(domain: .icon_ch1_ensemble, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            let probabilitiesCh2: (any GenericReaderProtocol)? = try await ProbabilityReader.makeMeteoSwissReader(domain: .icon_ch2_ensemble, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            let ch1: (any GenericReaderProtocol)? = try await MeteoSwissReader(domain: .icon_ch1, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            let ch2: (any GenericReaderProtocol)? = try await MeteoSwissReader(domain: .icon_ch2, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options)
-            return [probabilitiesCh2, probabilitiesCh1, ch2, ch1].compactMap({ $0 })
+            return [] // migrated
         case .icon_seamless_eps, .dwd_icon_seamless_eps:
             /// Note: ICON D2 EPS has been excluded, because it only provides 20 members and noticable different results compared to ICON EU EPS
             /// See: https://github.com/open-meteo/open-meteo/issues/876
@@ -1729,9 +1752,9 @@ enum MultiDomains: String, RawRepresentableString, CaseIterable, Sendable {
         case .ukmo_uk_ensemble_2km:
             return [] // migrated
         case .meteoswiss_icon_ch1_ensemble:
-            return try await MeteoSwissReader(domain: .icon_ch1_ensemble, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options).flatMap({ [$0] }) ?? []
+            return [] // migrated
         case .meteoswiss_icon_ch2_ensemble:
-            return try await MeteoSwissReader(domain: .icon_ch2_ensemble, lat: lat, lon: lon, elevation: elevation, mode: mode, options: options).flatMap({ [$0] }) ?? []
+            return [] // migrated
         case .ecmwf_seasonal_seamless:
             return []
         case .ecmwf_seas5:
@@ -2296,11 +2319,11 @@ enum MultiDomains: String, RawRepresentableString, CaseIterable, Sendable {
         case .italia_meteo_arpae_icon_2i:
             return nil // migrated
         case .meteoswiss_icon_ch1:
-            return try await MeteoSwissReader(domain: .icon_ch1, gridpoint: gridpoint, options: options)
+            return nil // migrated
         case .meteoswiss_icon_ch2:
-            return try await MeteoSwissReader(domain: .icon_ch2, gridpoint: gridpoint, options: options)
+            return nil // migrated
         case .meteoswiss_icon_seamless:
-            return nil
+            return nil // migrated
         case .gfs05:
             return nil
         case .icon_seamless_eps, .dwd_icon_seamless_eps:
