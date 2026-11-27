@@ -1,27 +1,35 @@
 import Vapor
 import NIO
 import Synchronization
+import OmFileIO
 
 /// Counters to hold metrics
 enum OmMetrics {
-    static let fileCacheInactivityEvictions = Atomic(0)
-    static let fileCacheLocalModified = Atomic(0)
-    static let fileCacheRemoteModified = Atomic(0)
-    static let fileCacheRemoteDeleted = Atomic(0)
-    static let fileCacheRemoteRevalidated = Atomic(0)
-    static let fileCacheRemoteCheckedExist = Atomic(0)
-    static let fileCacheCurrentlyOpeningFiles = Atomic(0)
-    static let fileCacheCurrentlyWaitingOnOpeningFiles = Atomic(0)
-    
     static let requestsQueued = Atomic(0)
     static let requestsRunning = Atomic(0)
     static let requestsTooManyLocationsTotal = Atomic(0)
     static let requestsErrorThrownTotal = Atomic(0)
     static let requestsForecastApiTotal = Atomic(0)
+    /// Immutable lookup with one atomic counter per API model.
+    static let requestsPerModelTotal = Dictionary(uniqueKeysWithValues: MultiDomains.allCases.map { ($0, ModelRequestCounter()) })
+
+    final class ModelRequestCounter: Sendable {
+        let value = Atomic(0)
+    }
+
+    /// Count requested locations once for each distinct resolved model.
+    static func recordModelRequest(models: [MultiDomains], locationCount: Int) {
+        for model in Set(models) {
+            requestsPerModelTotal[model]?.value.add(locationCount, ordering: .relaxed)
+        }
+    }
+
     static let requestsS3ApiTotal = Atomic(0)
     static let requestsElevationApiTotal = Atomic(0)
     static let requestsCloudflareWorkersTotal = Atomic(0)
     static let requestsServiceOverloadedTotal = Atomic(0)
+    
+    static let memoryReadAllocated = Atomic(0)
     
     static let limiterMinutelyExceededTotal = Atomic(0)
     static let limiterHourlyExceededTotal = Atomic(0)
@@ -46,30 +54,71 @@ struct MetricsController: RouteCollection {
         let monitored_ips = await ConcurrencyGroupLimiter.instance.numberOfTrackedSlots()
 
         let body = """
-# TYPE om_file_cache_inactive_evictions counter
-# HELP om_file_cache_inactive_evictions File cache entries evicted after inactivity
-om_file_cache_inactive_evictions_total \(OmMetrics.fileCacheInactivityEvictions.load(ordering: .relaxed))
-# TYPE om_file_cache_local_modified counter
-# HELP om_file_cache_local_modified Local files modified
-om_file_cache_local_modified_total \(OmMetrics.fileCacheLocalModified.load(ordering: .relaxed))
-# TYPE om_file_cache_remote_modified counter
-# HELP om_file_cache_remote_modified Remote files modified
-om_file_cache_remote_modified_total \(OmMetrics.fileCacheRemoteModified.load(ordering: .relaxed))
-# TYPE om_file_cache_remote_deleted counter
-# HELP om_file_cache_remote_deleted Remote files deleted
-om_file_cache_remote_deleted_total \(OmMetrics.fileCacheRemoteDeleted.load(ordering: .relaxed))
-# TYPE om_file_cache_remote_revalidated counter
-# HELP om_file_cache_remote_revalidated Remote file revalidations
-om_file_cache_remote_revalidated_total \(OmMetrics.fileCacheRemoteRevalidated.load(ordering: .relaxed))
-# TYPE om_file_cache_remote_checked_exist counter
-# HELP om_file_cache_remote_checked_exist Remote existence checks
-om_file_cache_remote_checked_exist_total \(OmMetrics.fileCacheRemoteCheckedExist.load(ordering: .relaxed))
-# TYPE om_file_cache_opening_files gauge
-# HELP om_file_cache_opening_files Currently opening files
-om_file_cache_opening_files \(OmMetrics.fileCacheCurrentlyOpeningFiles.load(ordering: .relaxed))
-# TYPE om_file_cache_waiting_on_opening gauge
-# HELP om_file_cache_waiting_on_opening Files queued waiting to open
-om_file_cache_waiting_on_opening \(OmMetrics.fileCacheCurrentlyWaitingOnOpeningFiles.load(ordering: .relaxed))
+# TYPE om_file_local_open gauge
+# HELP om_file_local_open Number of open local files
+om_file_local_open \(OmFileSystemMetrics.fileLocalOpen.load(ordering: .relaxed))
+# TYPE om_file_local_modified_total counter
+# HELP om_file_local_modified_total Number of local file metadata updates
+om_file_local_modified_total \(OmFileSystemMetrics.fileLocalModifiedTotal.load(ordering: .relaxed))
+# TYPE om_file_remote_modified_unexpectedly_total counter
+# HELP om_file_remote_modified_unexpectedly_total Number of remote file metadata updates thrown while reading data
+om_file_remote_modified_unexpectedly_total \(OmFileSystemMetrics.fileRemoteModifiedUnexpectedlyTotal.load(ordering: .relaxed))
+# TYPE om_file_local_directories_open gauge
+# HELP om_file_local_directories_open Number of open local directories
+om_file_local_directories_open \(OmFileSystemMetrics.fileLocalDirectoriesOpen.load(ordering: .relaxed))
+# TYPE om_file_local_directory_updated_total counter
+# HELP om_file_local_directory_updated_total Number of local directory refreshes
+om_file_local_directory_updated_total \(OmFileSystemMetrics.fileLocalDirectoryUpdatedTotal.load(ordering: .relaxed))
+# TYPE om_file_local_directory_modified_total counter
+# HELP om_file_local_directory_modified_total Number of local directory content changes
+om_file_local_directory_modified_total \(OmFileSystemMetrics.fileLocalDirectoryModifiedTotal.load(ordering: .relaxed))
+# TYPE om_file_remote_open gauge
+# HELP om_file_remote_open Number of open remote files
+om_file_remote_open \(OmFileSystemMetrics.fileRemoteOpen.load(ordering: .relaxed))
+# TYPE om_file_remote_modified_total counter
+# HELP om_file_remote_modified_total Number of remote file metadata updates
+om_file_remote_modified_total \(OmFileSystemMetrics.fileRemoteModifiedTotal.load(ordering: .relaxed))
+# TYPE om_file_remote_directories_open gauge
+# HELP om_file_remote_directories_open Number of open remote directories
+om_file_remote_directories_open \(OmFileSystemMetrics.fileRemoteDirectoriesOpen.load(ordering: .relaxed))
+# TYPE om_file_remote_directory_updated_total counter
+# HELP om_file_remote_directory_updated_total Number of remote directory refreshes
+om_file_remote_directory_updated_total \(OmFileSystemMetrics.fileRemoteDirectoryUpdatedTotal.load(ordering: .relaxed))
+# TYPE om_file_remote_directory_update_running gauge
+# HELP om_file_remote_directory_update_running Number of remote directory loads and revalidations currently running
+om_file_remote_directory_update_running \(OmFileSystemMetrics.fileRemoteDirectoryUpdateRunning.load(ordering: .relaxed))
+# TYPE om_file_remote_directory_update_waiting gauge
+# HELP om_file_remote_directory_update_waiting Number of callers waiting for a remote directory update
+om_file_remote_directory_update_waiting \(OmFileSystemMetrics.fileRemoteDirectoryUpdateWaiting.load(ordering: .relaxed))
+# TYPE om_file_remote_directory_modified_total counter
+# HELP om_file_remote_directory_modified_total Number of remote directory content changes
+om_file_remote_directory_modified_total \(OmFileSystemMetrics.fileRemoteDirectoryModifiedTotal.load(ordering: .relaxed))
+# TYPE om_file_remote_payload_waiting gauge
+# HELP om_file_remote_payload_waiting Number of callers waiting for a remote payload to resolve
+om_file_remote_payload_waiting \(OmFileSystemMetrics.fileRemotePayloadWaiting.load(ordering: .relaxed))
+# TYPE om_file_remote_payload_update_waiting gauge
+# HELP om_file_remote_payload_update_waiting Number of callers waiting for a remote payload update to resolve
+om_file_remote_payload_update_waiting \(OmFileSystemMetrics.fileRemotePayloadUpdateWaiting.load(ordering: .relaxed))
+# TYPE om_block_cache_fetches_running gauge
+# HELP om_block_cache_fetches_running Running remote data fetches
+om_block_cache_fetches_running \(OmFileSystemMetrics.blockCacheFetchesRunning.load(ordering: .relaxed))
+# TYPE om_block_cache_fetches_queued gauge
+# HELP om_block_cache_fetches_queued Queued remote data fetches
+om_block_cache_fetches_queued \(OmFileSystemMetrics.blockCacheFetchesQueued.load(ordering: .relaxed))
+# TYPE om_block_cache_queue_full_total counter
+# HELP om_block_cache_queue_full_total Queue full errors
+om_block_cache_queue_full_total \(OmFileSystemMetrics.blockCacheQueueFullTotal.load(ordering: .relaxed))
+# TYPE om_block_cache_fetched_bytes_total counter
+# UNIT om_block_cache_fetched_bytes_total bytes
+# HELP om_block_cache_fetched_bytes_total Remote data fetched bytes
+om_block_cache_fetched_bytes_total \(OmFileSystemMetrics.blockCacheFetchedBytesTotal.load(ordering: .relaxed))
+# TYPE om_block_cache_preloads_bytes_total counter
+# UNIT om_block_cache_preloads_bytes_total bytes
+# HELP om_block_cache_preloads_bytes_total Remote data preloaded bytes
+om_block_cache_preloads_bytes_total \(OmFileSystemMetrics.blockCachePreloadsBytesTotal.load(ordering: .relaxed))
+# TYPE om_block_cache_merged_blocks_total counter
+# HELP om_block_cache_merged_blocks_total Merged blocks
+om_block_cache_merged_blocks_total \(OmFileSystemMetrics.blockCacheMergedBlocksTotal.load(ordering: .relaxed))
 # TYPE om_block_cache_used_bytes gauge
 # UNIT om_block_cache_used_bytes bytes
 # HELP om_block_cache_used_bytes Used cache bytes
@@ -109,6 +158,11 @@ om_requests_cloudflare_workers_total \(OmMetrics.requestsCloudflareWorkersTotal.
 # TYPE om_requests_forecast_api_total counter
 # HELP om_requests_forecast_api_total Number of Forecast API calls
 om_requests_forecast_api_total \(OmMetrics.requestsForecastApiTotal.load(ordering: .relaxed))
+# TYPE om_requests_model_total counter
+# HELP om_requests_model_total Number of requested locations per resolved model, including calls that fail after locations are counted
+\(MultiDomains.allCases.map { model in
+    "om_requests_model_total{model=\"\(model.rawValue)\"} \(OmMetrics.requestsPerModelTotal[model]!.value.load(ordering: .relaxed))"
+}.joined(separator: "\n"))
 # TYPE om_requests_s3_api_total counter
 # HELP om_requests_s3_api_total Number of S3 API calls
 om_requests_s3_api_total \(OmMetrics.requestsS3ApiTotal.load(ordering: .relaxed))
@@ -120,8 +174,10 @@ om_requests_elevation_api_total \(OmMetrics.requestsElevationApiTotal.load(order
 om_requests_rate_limited_total{window="1m"} \(OmMetrics.limiterMinutelyExceededTotal.load(ordering: .relaxed))
 om_requests_rate_limited_total{window="1h"} \(OmMetrics.limiterHourlyExceededTotal.load(ordering: .relaxed))
 om_requests_rate_limited_total{window="24h"} \(OmMetrics.limiterDailyExceededTotal.load(ordering: .relaxed))
+# TYPE om_memory_read_allocated_bytes counter
+# HELP om_memory_read_allocated_bytes Allocated read arrays
+om_memory_read_allocated_bytes \(OmMetrics.memoryReadAllocated.load(ordering: .relaxed))
 # EOF
-
 """
 
         var headers = HTTPHeaders()

@@ -1,5 +1,7 @@
 import Foundation
+import AsyncHTTPClient
 import Vapor
+import OmFileIO
 
 /**
 Download the open-meteo weather database from a S3 server.
@@ -20,6 +22,9 @@ DATA_DIRECTORY=/Volumes/2TB_1GBs/data/ API_SYNC_APIKEYS=123 openmeteo-api
 DATA_DIRECTORY=/Volumes/2TB_1GBs/data2/ openmeteo-api sync cmc_gem_gdps,dwd_icon_d2,dwd_icon temperature_2m --server http://127.0.0.1:8080/ --apikey 123 --past-days 30 --repeat-interval 5
 */
 struct SyncCommand: AsyncCommand {
+    /// A failed model marks the process as failed, so the command ends non-zero after the other models synced
+    var exitStatus: ProcessExitStatus = .shared
+
     var help: String {
         return "Download the open-meteo weather database from a S3 server."
     }
@@ -46,17 +51,29 @@ struct SyncCommand: AsyncCommand {
         @Option(name: "repeat-interval", help: "If set, check for new files every specified amount of minutes.")
         var repeatInterval: Int?
 
-        @Option(name: "concurrent", short: "c", help: "Number of concurrent files per model download. Default 2")
+        @Option(name: "concurrent", short: "c", help: "Number of concurrent files per model download. Default 2, range 1-32. Product with max-concurrent-reads must not exceed 128.")
         var concurrent: Int?
         
         @Option(name: "concurrent-models", short: "c", help: "Number of concurrent models to download. Default 2")
         var concurrentModels: Int?
 
-        @Flag(name: "execute", help: "Actually perfom file delete on cleanup")
+        @Flag(name: "execute", help: "Actually perform file delete on cleanup")
         var execute: Bool
 
         @Option(name: "year", help: "Download one year or a range of years (e.g. 2000-2005)")
         var year: String?
+
+        @Option(name: "bounding-box", help: "Only keep data inside a box 'lat1,lon1,lat2,lon2'. Chunks holding no cell inside the box are written as NaN")
+        var boundingBox: String?
+
+        @Option(name: "polygon", help: "Only keep data inside a WGS84 polygon like --bounding-box, as a GeoJSON MultiPolygon coordinates array '[[[[lon,lat],...]],...]' (outer rings counter-clockwise, holes clockwise), or @path to a file holding it. Cannot be combined with --bounding-box")
+        var polygon: String?
+
+        @Option(name: "max-merge-gap-bytes", help: "Maximum gap to merge into a regional HTTP read, with KB/MB/GB/TB suffix. Default 128KB (128 KiB), maximum 1MB (1 MiB). Use 0KB to merge only adjacent chunks.")
+        var maxMergeGapBytes: String?
+
+        @Option(name: "max-concurrent-reads", help: "Maximum concurrent regional HTTP reads per file. Default 8, range 1-32. Product with concurrent must not exceed 128.")
+        var maxConcurrentReads: Int?
     }
 
     /// All weather variables that may be available for `previous days API`
@@ -74,7 +91,24 @@ struct SyncCommand: AsyncCommand {
             }
         }
         let modelsSet = try signature.models.split(separator: ";").map({
-            try DomainRegistry.load(commaSeparated: String($0))
+            var models = try DomainRegistry.load(commaSeparated: String($0))
+            // ICON readers also use variables stored on the native grid.
+            for (model, native) in [
+                (DomainRegistry.dwd_icon_d2, DomainRegistry.dwd_icon_d2_native),
+                (.dwd_icon_eu, .dwd_icon_eu_native),
+                (.dwd_icon, .dwd_icon_global_native),
+                (.dwd_icon_d2_eps, .dwd_icon_d2_eps_native),
+                (.dwd_icon_eu_eps, .dwd_icon_eu_eps_native),
+                (.dwd_icon_eps, .dwd_icon_global_eps_native),
+                (.dwd_icon_d2_eps_ensemble_mean, .dwd_icon_d2_eps_native_ensemble_mean),
+                (.dwd_icon_eu_eps_ensemble_mean, .dwd_icon_eu_eps_native_ensemble_mean),
+                (.dwd_icon_eps_ensemble_mean, .dwd_icon_global_eps_native_ensemble_mean)
+            ] {
+                if models.contains(model) && !models.contains(native) {
+                    models.append(native)
+                }
+            }
+            return models
         })
         guard Curl.cacheDirectory == nil else {
             fatalError("HTTP_CACHE enabled")
@@ -94,7 +128,32 @@ struct SyncCommand: AsyncCommand {
 
         let pastDays = signature.pastDays ?? 7
         let concurrent = signature.concurrent ?? 2
+        guard (1...32).contains(concurrent) else {
+            throw ForecastApiError.generic(message: "--concurrent must be between 1 and 32")
+        }
+        let maxMergeGapBytes = try signature.maxMergeGapBytes.map { try ByteSizeParser.parseSizeStringToBytes($0) } ?? SyncBoundingBox.defaultMaxMergeGapBytes
+        guard (0...1024 * 1024).contains(maxMergeGapBytes) else {
+            throw ForecastApiError.generic(message: "--max-merge-gap-bytes must be between 0KB and 1MB")
+        }
+        let maxConcurrentReads = signature.maxConcurrentReads ?? SyncBoundingBox.defaultMaxConcurrentReads
+        guard (1...32).contains(maxConcurrentReads) else {
+            throw ForecastApiError.generic(message: "--max-concurrent-reads must be between 1 and 32")
+        }
+        guard concurrent * maxConcurrentReads <= 128 else {
+            throw ForecastApiError.generic(message: "--concurrent multiplied by --max-concurrent-reads must not exceed 128")
+        }
         let concurrentModels = signature.concurrentModels ?? 2
+        guard signature.boundingBox == nil || signature.polygon == nil else {
+            throw ForecastApiError.generic(message: "--bounding-box and --polygon cannot be combined")
+        }
+        let region: (any GeographicRegion)?
+        if let polygon = signature.polygon {
+            region = try SyncPolygon(argument: polygon)
+        } else if let boundingBox = signature.boundingBox {
+            region = try BoundingBoxWGS84(commaSeparated: boundingBox)
+        } else {
+            region = nil
+        }
 
         /// Select all files that contain data within a range of years
         let yearRange = signature.year.map { yearStr in
@@ -123,7 +182,6 @@ struct SyncCommand: AsyncCommand {
             let (models, variablesSig) = arg1
             
             return models.map { model in
-                let server = server.replacing("MODEL", with: model.bucketName)
                 return (server, model, variablesSig)
             }
         }.grouped(by: { $0.server }).flatMap( { $0.value })
@@ -147,10 +205,14 @@ struct SyncCommand: AsyncCommand {
                             yearRange: yearRange,
                             pastDays: pastDays,
                             apikey: signature.apikey,
-                            downloadPressureNow: downloadPressureNow
+                            downloadPressureNow: downloadPressureNow,
+                            region: region,
+                            maxMergeGapBytes: maxMergeGapBytes,
+                            maxConcurrentReads: maxConcurrentReads
                         )
                     } catch {
                         logger.critical("Error during sync \(error)")
+                        exitStatus.markFailure()
                     }
                 }
                 if downloadPressureNow {
@@ -165,8 +227,20 @@ struct SyncCommand: AsyncCommand {
         }
     }
     
-    func syncModel(application: Application, concurrent: Int, server: String, model: DomainRegistry, variablesSig: [String], yearRange: Range<Timestamp>?, pastDays: Int, apikey: String?, downloadPressureNow: Bool) async throws {
+    func syncModel(application: Application, concurrent: Int, server: String, model: DomainRegistry, variablesSig: [String], yearRange: Range<Timestamp>?, pastDays: Int, apikey: String?, downloadPressureNow: Bool, region: (any GeographicRegion)?, maxMergeGapBytes: Int = SyncBoundingBox.defaultMaxMergeGapBytes, maxConcurrentReads: Int = SyncBoundingBox.defaultMaxConcurrentReads) async throws {
         let logger = application.logger
+        
+        /// The digital elevation model has no grid and only static files, which are copied whole
+        let keep: SyncBoundingBox?
+        if let region, model != .copernicus_dem90 {
+            guard let grid = try await model.getDomain()?.grid else {
+                throw ForecastApiError.generic(message: "regional sync is not supported for this grid")
+            }
+            keep = try SyncBoundingBox(grid: grid, region: region, maxMergeGapBytes: maxMergeGapBytes, maxConcurrentReads: maxConcurrentReads)
+        } else {
+            keep = nil
+        }
+        let endpoint = S3ServerHealth(client: .sharedRemoteData, logger: logger, servers: [S3BucketEndpoint(rawEndpoint: server, profile: nil)], checksHealth: false)
         
         /// Undocumented switch to download all weather variables. This can generate immense traffic!
         let downloadAllVariables = variablesSig.contains("really_download_all_variables")
@@ -183,7 +257,7 @@ struct SyncCommand: AsyncCommand {
         let timeRange = yearRange ?? Timestamp.now().add(-24 * 3600 * pastDays) ..< Timestamp(2200, 1, 1)
         
         /// Get a list of all variables from all models
-        let remoteDirectories = try await S3List.s3list(client: client, server: server, prefix: "data/\(model.rawValue)/", apikey: apikey, deadLineHours: 0.1).directories
+        let remoteDirectories = try await S3List.s3list(server: server, client: client, logger: logger, prefix: "data/\(model.rawValue)/", apikey: apikey, deadLineHours: 0.1).directories
         
         /// Filter variables to download
         let toDownload: [S3List.ListV2File] = try await remoteDirectories.mapConcurrent(nConcurrent: concurrent) { remoteDirectory -> [S3List.ListV2File] in
@@ -202,8 +276,8 @@ struct SyncCommand: AsyncCommand {
                     variables.contains(where: { $0 == variable }) else {
                 return []
             }
-            let remote = try await S3List.s3list(client: client, server: server, prefix: remoteDirectory, apikey: apikey, deadLineHours: 0.1)
-            let filtered = remote.files.includeFiles(timeRange: timeRange, domain: model).includeFiles(compareLocalDirectory: OpenMeteo.dataDirectory)
+            let remote = try await S3List.s3list(server: server, client: client, logger: logger, prefix: remoteDirectory, apikey: apikey, deadLineHours: 0.1)
+            let filtered = remote.files.includeFiles(timeRange: timeRange, domain: model).includeFiles(compareLocalDirectory: OpenMeteo.dataDirectory, modificationTimeOnly: keep != nil)
             return Array(filtered)
         }.flatMap({$0})
         
@@ -217,7 +291,7 @@ struct SyncCommand: AsyncCommand {
         try await toDownload.foreachConcurrent(nConcurrent: concurrent) { download in
             var request = ClientRequest(url: URI("\(server)\(download.name)"))
             if apikey != nil {
-                try request.query.encode(S3DataController.DownloadParams(apikey: apikey, rate: nil))
+                try request.query.encode(S3DataController.DownloadParams(apikey: apikey))
             }
             let pathNoData = download.name[download.name.index(download.name.startIndex, offsetBy: 5)..<download.name.endIndex]
             let localFile = "\(OpenMeteo.dataDirectory)/\(pathNoData)"
@@ -235,21 +309,65 @@ struct SyncCommand: AsyncCommand {
                 /// Update the `last_run_availability_time` within meta.json
                 try json.with(last_run_availability_time: .now()).writeTo(path: localFile)
             } else {
-                for _ in 0..<10 {
-                    do {
-                        let response = try await client.executeRetryChunked(.init(url: request.url.string), logger: logger)
-                        /// Download file chunked into 8 MB parts. Get 4 chunks in parallel
-                        try await response.body.saveTo(file: localFile, size: try response.contentLength(), modificationDate: response.headers.lastModified?.value, logger: logger)
-                        await progress.add(try response.contentLength() ?? 0)
-                        break
-                    } catch CurlErrorNonRetry.fileModifiedSinceLastDownload {
-                        /// Because we are downloading chunks, the remote server might have updated the initial file and we have to restart the entire download
-                        try FileManager.default.removeItemIfExists(at: localFile)
+                // Static files are copied whole and skip the remote metadata reads.
+                if let keep, download.name.hasSuffix(".om"), !download.name.contains("/static/") {
+                    // The server reads the API key from the URL query.
+                    let object = download.name + (request.url.query.map { "?\($0)" } ?? "")
+                    if try await downloadBoundingBox(keep: keep, url: request.url.string, endpoint: endpoint, object: object, download: download, localFile: localFile, logger: logger) != nil {
+                        await progress.add(download.fileSize)
+                        return
                     }
                 }
+                let fetched = try await downloadWholeFile(client: client, url: request.url.string, download: download, localFile: localFile, logger: logger)
+                await progress.add(fetched)
             }
         }
         await progress.finish()
+    }
+
+    /// Restart the complete download if the remote file changes between range requests.
+    private func downloadWholeFile(client: HTTPClient, url: String, download: S3List.ListV2File, localFile: String, logger: Logger) async throws -> Int {
+        var attempts = 0
+        while true {
+            try Task.checkCancellation()
+            attempts += 1
+            do {
+                let response = try await client.executeRetryChunked(.init(url: url), logger: logger, file: attempts == 1 ? download : nil)
+                let size = try response.contentLength()
+                // Download in 8 MiB parts, with four requests in parallel.
+                try await response.body.saveTo(file: localFile, size: size, modificationDate: response.headers.lastModified?.value, logger: logger)
+                return size ?? 0
+            } catch CurlErrorNonRetry.fileModifiedOrPrevalidationFailed {
+                try FileManager.default.removeItemIfExists(at: localFile)
+                guard attempts < 10 else { throw CurlErrorNonRetry.fileModifiedOrPrevalidationFailed }
+            }
+        }
+    }
+
+    /// Returns nil for unsupported files so the caller can download them whole.
+    private func downloadBoundingBox(keep: SyncBoundingBox, url: String, endpoint: S3ServerHealth, object: String, download: S3List.ListV2File, localFile: String, logger: Logger) async throws -> Int? {
+        var attempts = 0
+        var loggedTimeout = false
+        while true {
+            try Task.checkCancellation()
+            attempts += 1
+            do {
+                // Use listing metadata initially; refresh it when restarting a failed attempt.
+                let remote = attempts == 1
+                    ? OmHttpReaderBackend(context: endpoint, object: object, count: download.fileSize, eTag: download.eTag, lastModified: download.modificationTime)
+                    : try await OmHttpReaderBackend(context: endpoint, object: object)
+                return try await keep.write(remote: remote, url: url, to: localFile, modificationTime: remote.lastModified, logger: logger)
+            } catch CurlErrorNonRetry.fileModifiedOrPrevalidationFailed {
+                // Bbox writes leave the existing local file untouched until they succeed.
+                guard attempts < 10 else { throw CurlErrorNonRetry.fileModifiedOrPrevalidationFailed }
+            } catch CurlError.timeoutReached {
+                guard attempts < 10 else { throw CurlError.timeoutReached }
+                if !loggedTimeout {
+                    logger.warning("Timeout reading \(download.name) with a bounding box, retrying the file")
+                    loggedTimeout = true
+                }
+            }
+        }
     }
 }
 
@@ -271,10 +389,10 @@ fileprivate extension URL {
     }
 }
 
-fileprivate extension Array where Element == S3List.ListV2File {
+extension Array where Element == S3List.ListV2File {
     /// Only include files with data newer than a given timestamp. This is based on evaluating the time-chunk in the filename and is not based on the modification time
     func includeFiles(timeRange: Range<Timestamp>, domain registry: DomainRegistry) -> [Element] {
-        guard let domain = registry.getDomain() else {
+        guard let domain = registry.timeSeriesMetadata else {
             return []
         }
         let omFileLength = domain.omFileLength
@@ -301,7 +419,8 @@ fileprivate extension Array where Element == S3List.ListV2File {
     }
 
     /// Compare remote files to local files. Only keep files that are not available locally or older.
-    func includeFiles(compareLocalDirectory: String) -> [Element] {
+    /// With `modificationTimeOnly`, sizes are not compared, because files synced with a bounding box differ in size from the remote file
+    func includeFiles(compareLocalDirectory: String, modificationTimeOnly: Bool) -> [Element] {
         let resourceKeys = Set<URLResourceKey>([.contentModificationDateKey, .fileSizeKey])
         return self.filter({ remoteFile in
             let pathNoData = remoteFile.name[remoteFile.name.index(remoteFile.name.startIndex, offsetBy: 5)..<remoteFile.name.endIndex]
@@ -311,14 +430,13 @@ fileprivate extension Array where Element == S3List.ListV2File {
                   let modificationTime = resourceValues.contentModificationDate else {
                 return true
             }
-            if remoteFile.name.contains("meta.json") {
+            if remoteFile.name.contains("meta.json") || (modificationTimeOnly && remoteFile.name.hasSuffix(".om") && !remoteFile.name.contains("/static/")) {
                 /// meta.json is modified during sync to replace the `last_run_availability_time`.
                 /// Size might be different. Only check for modification time.
-                return remoteFile.modificationTime > modificationTime.addingTimeInterval(1)
+                return remoteFile.modificationTime > modificationTime.addingTimeInterval(1).toTimestamp()
             }
             // Add one seconds delay due to inaccuracy in timestamps
-            return remoteFile.fileSize != size || remoteFile.modificationTime > modificationTime.addingTimeInterval(1)
+            return remoteFile.fileSize != size || remoteFile.modificationTime > modificationTime.addingTimeInterval(1).toTimestamp()
         })
     }
 }
-
